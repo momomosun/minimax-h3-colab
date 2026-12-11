@@ -1,0 +1,28 @@
+# Secrets & credentials — NEVER commit!
+.env
+.env.*
+*.key
+*.pem
+*secret*
+*token*
+*creds*
+*credentials*
+h3-colab-config*.json
+minimax-h3-colab*.json
+
+# Live watcher runtime files
+ctl/config.json
+ctl/watchdog.json
+inbox/
+outbox/
+done/
+*.log
+*.png
+
+# Python / OS / Scratch
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+old/

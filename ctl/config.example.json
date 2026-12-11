@@ -1,0 +1,5 @@
+{
+  "colab_url": "https://colab.research.google.com/drive/YOUR_COLAB_NOTEBOOK_ID",
+  "health_url": "https://h3.example.com/health",
+  "cdp_port": 9222
+}

@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "prefer_gpus": [
+    "G4",
+    "H100",
+    "A100"
+  ],
+  "min_vram_gb": 75.0,
+  "retry_interval_sec": 600
+}
