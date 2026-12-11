@@ -106,7 +106,9 @@ def write_remote_request(host: str, ctl_dir: str, req_id: str, payload: dict) ->
     body = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
     cmd = (
         f"mkdir -p {inbox_dir} {outbox_dir} {done_dir} && "
-        f"cat > {qtmp} && chmod 660 {qtmp} && mv {qtmp} {qfinal}"
+        f"cat > {qtmp} && "
+        f"(if [ \"$(stat -f '%Sg' {inbox_dir} 2>/dev/null || echo '')\" = 'wheel' ]; then chmod 664 {qtmp}; else chmod 660 {qtmp}; fi) && "
+        f"mv {qtmp} {qfinal}"
     )
     p = ssh_run(host, cmd, stdin_bytes=body)
     if p.returncode != 0:

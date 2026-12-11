@@ -88,10 +88,23 @@ def resolve_watchdog_file(ctl_dir: pathlib.Path) -> pathlib.Path:
     return legacy_file
 
 
+def _effective_mode(parent: pathlib.Path, mode: int) -> int:
+    """Use strict group-only mode (0640) inside dedicated-group dirs (e.g. 1770 h3ctl).
+    Inside legacy /Users/Shared dirs that still inherit macOS `wheel` group (mode o+r),
+    add world-read (0644) so cross-account SSH clients not in `wheel` can still read outbox."""
+    try:
+        if (mode & 0o004) == 0 and (parent.stat().st_mode & 0o004) != 0:
+            return mode | 0o004
+    except OSError:
+        pass
+    return mode
+
+
 def atomic_write_json(path: pathlib.Path, data: dict[str, Any], mode: int = 0o640) -> None:
     if path.is_symlink():
         raise OSError(f"Refusing to overwrite symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    eff_mode = _effective_mode(path.parent, mode)
     payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = pathlib.Path(tmp_name)
@@ -99,7 +112,7 @@ def atomic_write_json(path: pathlib.Path, data: dict[str, Any], mode: int = 0o64
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(payload)
         try:
-            os.chmod(tmp_path, mode)
+            os.chmod(tmp_path, eff_mode)
         except OSError:
             pass
         os.replace(tmp_path, path)
@@ -116,10 +129,11 @@ def append_wd_log(outbox: pathlib.Path, msg: str) -> None:
         log_path = outbox / "watchdog.log"
         if log_path.is_symlink():
             return
+        eff_mode = _effective_mode(outbox, 0o640)
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
-        fd = os.open(str(log_path), flags, 0o640)
+        fd = os.open(str(log_path), flags, eff_mode)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(f"[{utc_now()}] {msg}\n")
     except Exception:
@@ -130,13 +144,14 @@ def safe_screenshot(page, dest: pathlib.Path, mode: int = 0o640) -> None:
     if dest.is_symlink():
         raise OSError(f"Refusing to overwrite symlink: {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    eff_mode = _effective_mode(dest.parent, mode)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".png", dir=str(dest.parent))
     os.close(fd)
     tmp_path = pathlib.Path(tmp_name)
     try:
         page.screenshot(path=str(tmp_path), full_page=False)
         try:
-            os.chmod(tmp_path, mode)
+            os.chmod(tmp_path, eff_mode)
         except OSError:
             pass
         os.replace(tmp_path, dest)
