@@ -15,6 +15,7 @@ import stat
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -81,7 +82,7 @@ def _headers(token: str, extra: Optional[dict[str, str]] = None) -> dict[str, st
     return headers
 
 
-def http_json(
+def http_json_raw(
     method: str,
     url: str,
     token: str,
@@ -93,15 +94,28 @@ def http_json(
     if content_type:
         extra["Content-Type"] = content_type
     req = urllib.request.Request(url, data=body, headers=_headers(token, extra), method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
+
+
+def http_json(
+    method: str,
+    url: str,
+    token: str,
+    body: Optional[bytes] = None,
+    content_type: Optional[str] = None,
+    timeout: int = 60,
+) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
+        return http_json_raw(method, url, token, body=body, content_type=content_type, timeout=timeout)
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         sys.exit(f"HTTP {exc.code} from {url}:\n{detail}")
     except urllib.error.URLError as exc:
         sys.exit(f"Connection failed ({url}): {exc.reason}")
+    except (TimeoutError, OSError) as exc:
+        sys.exit(f"Request error ({url}): {exc}")
 
 
 def encode_multipart(fields: dict[str, Any], files: list[tuple[str, Path]]) -> tuple[bytes, str]:
@@ -237,14 +251,62 @@ def cmd_generate(args: argparse.Namespace) -> None:
     job_id = job.get("job_id")
     if not job_id:
         sys.exit(f"Unexpected response from /generate: {job}")
+    eff_frames = job.get("effective_num_frames")
+    if isinstance(eff_frames, int) and eff_frames != frames:
+        print(f"[note] Server adjusted num_frames for active workflow: {frames} -> {eff_frames}")
     print(f"Job queued: {job_id}")
+    wait_and_download_job(url, token, job_id, Path(args.out).expanduser().resolve(), args.poll_interval, args.timeout)
 
+
+def wait_and_download_job(
+    url: str,
+    token: str,
+    job_id: str,
+    out_path: Path,
+    poll_interval: float = 3.0,
+    timeout: int = 1800,
+) -> None:
     t0 = time.monotonic()
     last_status = None
+    consecutive_errors = 0
+    max_poll_errors = 10
+    q_job_id = urllib.parse.quote(job_id, safe="")
     while True:
-        status_obj = http_json("GET", f"{url}/jobs/{job_id}", token, timeout=30)
-        status = status_obj.get("status", "unknown")
         elapsed = int(time.monotonic() - t0)
+        try:
+            status_obj = http_json_raw("GET", f"{url}/jobs/{q_job_id}", token, timeout=30)
+            consecutive_errors = 0
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:240]
+            if exc.code in (502, 503, 504, 520, 521, 522, 524, 530) and consecutive_errors < max_poll_errors:
+                consecutive_errors += 1
+                backoff = min(30.0, poll_interval * (1.5 ** consecutive_errors))
+                print(
+                    f"[{elapsed:4d}s] transient HTTP {exc.code} ({consecutive_errors}/{max_poll_errors}), retrying in {backoff:.1f}s...",
+                    flush=True,
+                )
+                time.sleep(backoff)
+                continue
+            sys.exit(
+                f"HTTP {exc.code} polling job {job_id}: {detail}\n"
+                f"You can resume later with: python3 h3_colab.py fetch --job-id {job_id} --out {out_path}"
+            )
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            if consecutive_errors < max_poll_errors:
+                consecutive_errors += 1
+                backoff = min(30.0, poll_interval * (1.5 ** consecutive_errors))
+                print(
+                    f"[{elapsed:4d}s] transient poll error ({consecutive_errors}/{max_poll_errors}): {exc}, retrying in {backoff:.1f}s...",
+                    flush=True,
+                )
+                time.sleep(backoff)
+                continue
+            sys.exit(
+                f"Connection failed polling job {job_id}: {exc}\n"
+                f"You can resume later with: python3 h3_colab.py fetch --job-id {job_id} --out {out_path}"
+            )
+
+        status = status_obj.get("status", "unknown")
         if status != last_status or elapsed % 15 == 0:
             msg = status_obj.get("message", "")
             print(f"[{elapsed:4d}s] status={status}" + (f" ({msg})" if msg else ""), flush=True)
@@ -256,18 +318,25 @@ def cmd_generate(args: argparse.Namespace) -> None:
             err = status_obj.get("error", "Unknown error")
             sys.exit(f"Generation failed on Colab:\n{err}")
 
-        if elapsed > args.timeout:
-            sys.exit(f"Timed out after {args.timeout}s waiting for job {job_id}")
-        time.sleep(args.poll_interval)
+        if elapsed > timeout:
+            sys.exit(
+                f"Timed out after {timeout}s waiting for job {job_id}\n"
+                f"You can resume later with: python3 h3_colab.py fetch --job-id {job_id} --out {out_path}"
+            )
+        time.sleep(poll_interval)
 
-    out_path = Path(args.out).expanduser().resolve()
     print(f"Downloading MP4 to {out_path} ...")
-    size = download_file(f"{url}/jobs/{job_id}/download", token, out_path)
+    size = download_file(f"{url}/jobs/{q_job_id}/download", token, out_path)
     duration = status_obj.get("duration_sec")
     extra = f", server_time={duration:.1f}s" if isinstance(duration, (int, float)) else ""
     print(f"Done! Saved {out_path} ({size / (1024 * 1024):.2f} MB{extra})")
     if status_obj.get("drive_path"):
         print(f"Google Drive backup: {status_obj['drive_path']}")
+
+
+def cmd_fetch(args: argparse.Namespace) -> None:
+    url, token = load_config(args.url, args.token)
+    wait_and_download_job(url, token, args.job_id, Path(args.out).expanduser().resolve(), args.poll_interval, args.timeout)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -290,6 +359,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_shut = sub.add_parser("shutdown", help="Remotely stop and unassign the Colab GPU runtime")
     p_shut.set_defaults(func=cmd_shutdown)
+
+    p_fetch = sub.add_parser("fetch", help="Resume polling and download an existing job by --job-id")
+    p_fetch.add_argument("--job-id", required=True, help="Existing job_id returned by /generate")
+    p_fetch.add_argument("--out", required=True, help="Local output .mp4 path")
+    p_fetch.add_argument("--poll-interval", type=float, default=3.0, help="Status poll interval in seconds")
+    p_fetch.add_argument("--timeout", type=int, default=1800, help="Max wait seconds (default 1800)")
+    p_fetch.set_defaults(func=cmd_fetch)
 
     p_gen = sub.add_parser(
         "generate",

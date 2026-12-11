@@ -21,12 +21,12 @@ flowchart LR
 | --- | --- |
 | `DEPLOY.md` | **完整部署与运维手册**（固定域名、Colab Secrets、客户端、24/7 看门狗、避坑指南） |
 | `minimax_h3_colab_server.ipynb` | 上传到 Google Colab 运行的服务器端 Notebook（Cell 1–5） |
-| `h3_colab.py` | 本机客户端 CLI（纯 Python 3 标准库，零外部依赖；支持 `configure` / `health` / `generate` / `shutdown`） |
+| `h3_colab.py` | 本机客户端 CLI（纯 Python 3 标准库，零外部依赖；支持 `configure` / `health` / `generate` / `fetch` / `shutdown`） |
 | `ctl/h3_colab_watcher.py` | 常驻 Mac 上运行的 24/7 看门狗 + 目录队列控制器（自动抢卡、自动点掉 Drive 弹窗、0 秒踢 T4/L4/40GB A100、自动热重载） |
-| `ctl/h3_colab_ctl.py` | 远程控制 CLI（通过 SSH 往 `/Users/Shared/h3-colab-ctl/inbox/` 写指令：`status` / `heartbeat` / `resources` / `start` / `stop` / `repair`） |
+| `ctl/h3_colab_ctl.py` | 远程控制 CLI（通过 SSH 往 `/Users/Shared/h3-colab-ctl/inbox/` 写指令：`heartbeat` / `status` / `resources` / `screenshot` / `sessions` / `test_second_gpu` / `fix_cell2_cell5` / `watchdog_on` / `watchdog_off` / `start` / `stop` / `repair`） |
 | `ctl/setup_watcher.sh` | 常驻 Mac 一键安装 venv + Playwright + Chrome 首次登录 + `LaunchAgent` 守护进程 |
 | `ctl/config.example.json` | 看门狗基础配置模板（复制为 `/Users/Shared/h3-colab-ctl/config.json`） |
-| `ctl/watchdog.example.json` | 24/7 抢卡策略模板（复制为 `/Users/Shared/h3-colab-ctl/watchdog.json`） |
+| `ctl/watchdog.example.json` | 24/7 抢卡策略模板（复制为 `/Users/Shared/h3-colab-ctl/state/watchdog.json`） |
 
 ## 极速上手（3 步）
 
@@ -59,4 +59,5 @@ python3 h3_colab.py generate \
 - 所有敏感信息仅存放于：
   - Google Colab Secrets（`H3_CF_CREDS_JSON`、`H3_API_TOKEN`、`H3_HOSTNAME`）
   - 客户端本机 `~/.config/minimax-h3-colab.json`（权限 `0600`）
-- `/Users/Shared/h3-colab-ctl/` 目录队列中**零密钥**；看门狗仅做无鉴权可达性探活，不接触任何 Token。
+- `/Users/Shared/h3-colab-ctl/` 目录队列中**零密钥**（`outbox` 权限 `1770` 且输出强制脱敏 `--token` / `API Token` / `Bearer` / 长串 Token）；看门狗仅做无鉴权可达性探活，不接触任何 Token。
+- 常驻 Mac 的 CDP 端口仅绑定 `127.0.0.1:9222`，仅建议在**单人可信主机**上部署看门狗。

@@ -18,6 +18,15 @@ if [ ! -x "${PY_BIN}" ]; then
   PY_BIN="$(command -v python3)"
 fi
 
+if [ ! -f "${SCRIPT_PATH}" ]; then
+  echo "Error: ${SCRIPT_PATH} not found. Copy ctl/h3_colab_watcher.py there first (see DEPLOY.md)." >&2
+  exit 1
+fi
+if [ ! -f "${CTL_DIR}/config.json" ]; then
+  echo "Error: ${CTL_DIR}/config.json not found. Copy ctl/config.example.json and fill in colab_url & health_url first." >&2
+  exit 1
+fi
+
 echo "==> 1. Creating Python venv at ${VENV_DIR} using ${PY_BIN}"
 if [ ! -d "${VENV_DIR}" ]; then
   "${PY_BIN}" -m venv "${VENV_DIR}"
@@ -26,7 +35,8 @@ fi
 "${VENV_DIR}/bin/pip" install --quiet playwright
 
 echo "==> 2. Checking /Users/Shared/h3-colab-ctl directories"
-mkdir -p "${CTL_DIR}/inbox" "${CTL_DIR}/outbox" "${CTL_DIR}/done" "${LOG_DIR}"
+mkdir -p "${CTL_DIR}/inbox" "${CTL_DIR}/outbox" "${CTL_DIR}/done" "${CTL_DIR}/state" "${LOG_DIR}"
+chmod 750 "${CTL_DIR}/state" 2>/dev/null || true
 
 echo "==> 3. Launching dedicated Chrome profile for one-time Google sign-in"
 echo "    (If you are NOT signed into your Colab Google account in the new Chrome window,"

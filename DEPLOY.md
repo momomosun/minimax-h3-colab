@@ -119,7 +119,12 @@ python3 h3_colab.py generate \
   --width 864 --height 480 --frames 124 --steps 20 \
   --out output.mp4
 
+# 若网络抖动导致轮询中断，可按 job_id 断点续查并下载成品
+python3 h3_colab.py fetch --job-id <JOB_ID> --out output.mp4
+
 # 主动释放 Colab GPU 运行时（省计算单元）
+# 注意：如果已开启 24/7 看门狗，请改用 `ctl/h3_colab_ctl.py stop`（或先 `watchdog_off`），
+# 否则直接 shutdown 后看门狗会在 retry_interval_sec 后自动重新抢卡！
 python3 h3_colab.py shutdown
 ```
 
@@ -149,22 +154,44 @@ Colab Pro+ 运行满 ~24 小时或网络抖动时会断开；重新连接时 Goo
 
 ### 1. 在常驻 Mac（如 Mac Mini）初始化共享目录
 
-```bash
-sudo mkdir -p /Users/Shared/h3-colab-ctl/{inbox,outbox,done,scripts}
-sudo chmod 777 /Users/Shared/h3-colab-ctl/{inbox,outbox,done}
-sudo chmod 755 /Users/Shared/h3-colab-ctl /Users/Shared/h3-colab-ctl/scripts
+> **安全前提（重要）**：
+> - 看门狗使用专用 Chrome 的本机 CDP 端口（`127.0.0.1:9222`，无鉴权），并且支持脚本 `os.execv` 热重载，因此**常驻 Mac 必须为单人可信主机（不要与其他不可信本地用户共用）**。
+> - `scripts/` 与 `state/` 目录及 `h3_colab_watcher.py` 仅对**看门狗运行用户**可写（`750`）：所有 `watchdog_on / watchdog_off / stop` 都通过 `inbox/` 指令由看门狗单写者原子更新 `state/watchdog.json`，避免跨账号权限冲突或代码被篡改。
+> - `inbox/ outbox/ done/` 使用专用组 + sticky 位（`1770`），避免使用 macOS 默认包含全员的 `staff` 组或 `777`。
+> - `LaunchAgent` 使用 `LimitLoadToSessionType=Aqua`（需要图形会话承载 Chrome 窗口），请确保常驻 Mac 开启自动登录图形界面或保持登录会话，并关闭休眠。
 
-# 复制脚本与配置模板
+假设常驻 Mac 上运行看门狗的 macOS 账号为 `WATCHER_USER`，远程 SSH 控制账号为 `SSH_USER`（两者可以相同或不同）：
+
+```bash
+WATCHER_USER="$(whoami)"
+SSH_USER="${WATCHER_USER}"   # 如跨账号控制，改为你的 SSH 登录用户名
+CTL_GROUP="h3ctl"
+
+# 1. 创建仅包含 WATCHER_USER 与 SSH_USER 的专用 macOS 组（避免用包含所有本地用户的 staff 组）
+sudo dseditgroup -o create "${CTL_GROUP}" 2>/dev/null || true
+sudo dseditgroup -o edit -a "${WATCHER_USER}" -t user "${CTL_GROUP}"
+sudo dseditgroup -o edit -a "${SSH_USER}" -t user "${CTL_GROUP}"
+
+# 2. 初始化目录权限（state/ 与 scripts/ 仅 WATCHER_USER 可写；inbox/outbox/done 组内可投递 + sticky 位）
+sudo mkdir -p /Users/Shared/h3-colab-ctl/{inbox,outbox,done,state,scripts}
+sudo chown -R "${WATCHER_USER}:${CTL_GROUP}" /Users/Shared/h3-colab-ctl
+sudo chmod 750 /Users/Shared/h3-colab-ctl /Users/Shared/h3-colab-ctl/scripts /Users/Shared/h3-colab-ctl/state
+sudo chmod 1770 /Users/Shared/h3-colab-ctl/{inbox,outbox,done}
+
+# 3. 以 WATCHER_USER 复制脚本与配置模板
 cp ctl/h3_colab_watcher.py /Users/Shared/h3-colab-ctl/scripts/h3_colab_watcher.py
-chmod 755 /Users/Shared/h3-colab-ctl/scripts/h3_colab_watcher.py
+chmod 750 /Users/Shared/h3-colab-ctl/scripts/h3_colab_watcher.py
 
 cp ctl/config.example.json /Users/Shared/h3-colab-ctl/config.json
-cp ctl/watchdog.example.json /Users/Shared/h3-colab-ctl/watchdog.json
-chmod 644 /Users/Shared/h3-colab-ctl/config.json
-chmod 666 /Users/Shared/h3-colab-ctl/watchdog.json
+chmod 640 /Users/Shared/h3-colab-ctl/config.json
+
+cp ctl/watchdog.example.json /Users/Shared/h3-colab-ctl/state/watchdog.json
+chmod 640 /Users/Shared/h3-colab-ctl/state/watchdog.json
 ```
 
-编辑 `/Users/Shared/h3-colab-ctl/config.json`，填入你的实际 Notebook URL 与固定域名：
+> **从旧版升级提示**：如果旧版部署把 `watchdog.json` 放在 `/Users/Shared/h3-colab-ctl/watchdog.json`，升级时**不要**执行 `cp ctl/watchdog.example.json ...`（否则会覆盖掉原来的配置并把已暂停的看门狗重新打开）。只需补建 `state/`（`chmod 750`）并执行 `mv /Users/Shared/h3-colab-ctl/watchdog.json /Users/Shared/h3-colab-ctl/state/watchdog.json`（或不手动复制，由新版看门狗首次启动自动迁移旧文件）；即使未建 `state/`，新版看门狗也会自动兼容读取旧路径。
+
+编辑 `/Users/Shared/h3-colab-ctl/config.json`，填入你的实际 Notebook URL 与固定域名（看门狗启动时会校验，若仍是占位符会直接报错退出）：
 
 ```json
 {
@@ -174,7 +201,7 @@ chmod 666 /Users/Shared/h3-colab-ctl/watchdog.json
 }
 ```
 
-编辑 `/Users/Shared/h3-colab-ctl/watchdog.json`（推荐 `retry_interval_sec: 600` 防止触发 Google 高频重试冷却）：
+编辑 `/Users/Shared/h3-colab-ctl/state/watchdog.json`（推荐 `retry_interval_sec: 600` 防止触发 Google 高频重试冷却）：
 
 ```json
 {
@@ -197,12 +224,14 @@ bash ctl/setup_watcher.sh
 3. 安装并启动 `~/Library/LaunchAgents/com.h3colab.watcher.plist`（开机自启 + 崩溃自动拉起）。
 
 ### 3. 看门狗内置保护机制
+- **防抖 + 运行态保护**：必须连续 3 次探活离线才触发离线恢复，且调用 `_trigger_run_all` 前先检查是否有 Cell 正在执行，避免单次网络抖动误中断在线的 Cell 5。
 - **0 秒秒踢弱卡**：通过递归遍历 `colab-status-bar` Shadow DOM 读取右下角徽章；一旦发现 `T4`、`L4` 或**不带 `High RAM` 的 `A100 (Python 3)`（40GB 阉割版）**，立刻断开重抢，不浪费 1 秒下载模型。
 - **自动勾选 `High-RAM`**：切换运行时类型时自动识别 Colab 新版 `md-switch` 开关并勾选 `High-RAM`。
 - **Cell 1 显存二次核验**：对 `A100 High RAM` 在启动 Cell 1–5 后 20 秒自动滚到 Cell 1 底部读输出，确保 VRAM `>= min_vram_gb`。
 - **自动点掉 Drive 弹窗**：Cell 2 弹出 Google Drive 授权框时自动点 `No, thanks`，让 Cell 3–5 顺畅执行。
-- **防 `repair` 误杀下载**：当 Cell 4 正在下载/加载权重且无报错时，外部发来的 `repair` 指令会自动等待 `/health` 上线，不会打断已有下载。
+- **防 `repair` 误杀在线服务或下载**：当 `/health` 已在线（含 401 Bearer 可达）或 Cell 4/5 正在运行且无报错时，`start` / `repair` 不会强行重启或打断下载。
 - **反卡死轮转**：如果 `Allocating runtime` 卡住超过 6 分钟，自动刷新页面并轮转请求下一个候选 GPU。
+- **关闭即静默**：当 `state/watchdog.json` 中 `enabled: false` 时，看门狗不执行任何踢卡、自动 Run all 或抢卡动作。
 
 ### 4. 从客户端远程操控看门狗
 
@@ -241,7 +270,7 @@ python3 ctl/h3_colab_ctl.py stop --ssh macmini
 | `/health` 返回 `HTTP 530` / `error code: 1033` | Colab 离线、正在下载 124GB 模型、或 Cell 5 尚未启动 | 跑 `ctl/h3_colab_ctl.py status` 看 Cell 4 下载进度；下载通常需 5–10 分钟，期间不要重启 |
 | `/health` 返回 `HTTP 401 Missing Bearer token` | 服务已在线，但请求未带正确 `Authorization: Bearer ...` | 重新运行 `h3_colab.py configure --url ... --token ...` |
 | `/health` 返回 `HTTP 500 NameError: ACTIVE_DRIVE_DIR` | Cell 2 被跳过未执行 | 运行 `ctl/h3_colab_ctl.py fix_cell2_cell5` 热修复（不丢已加载权重） |
-| 一直被降级成 `T4 / L4` 或弹 `Failed to assign a backend`（`AssignFailure [4]`） | 刚释放高端卡或短时间高频重试，触发 Google 冷却限流 | 将 `watchdog.json` 的 `retry_interval_sec` 设为 `600`（10 分钟）并暂停外部脚本的高频 `repair`，等待冷却结束 |
+| 一直被降级成 `T4 / L4` 或弹 `Failed to assign a backend`（`AssignFailure [4]`） | 刚释放高端卡或短时间高频重试，触发 Google 冷却限流 | 将 `state/watchdog.json` 的 `retry_interval_sec` 设为 `600`（10 分钟）并暂停外部脚本的高频 `repair`，等待冷却结束 |
 | 拿到 `A100` 但显存只有 `39.49 GB` | Colab 分配了不带 `High RAM` 的 40GB A100 | 确认 `h3_colab_watcher.py` 已更新到最新版（0 秒自动踢掉 `A100 (Python 3)` 并自动勾选 `High-RAM`） |
 | 报错 `need_human_auth` | Google 登录态过期或出现 2FA/验证码 | 在常驻 Mac 的专用 Chrome 窗口里人工完成登录即可恢复 |
 | 想开第 2 台并发跑 | 单 Colab Pro+ 账号硬性限制最多 1 张高端 GPU | 需使用第 2 个独立 Colab Pro+ 账号 + 第 2 条 Cloudflare Named Tunnel（如 `h3-2.example.com`） |

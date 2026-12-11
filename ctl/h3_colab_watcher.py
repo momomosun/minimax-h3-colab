@@ -2,11 +2,11 @@
 """
 MiniMax-H3 Colab Directory Watcher (runs on a dedicated macOS host)
 
-Watches `<ctl-dir>/inbox/*.json` for control requests from mo's machine:
-  - {"action": "start",  "prefer_gpus": ["G4", "H100"], "min_vram_gb": 75, "timeout_sec": 900}
+Watches `<ctl-dir>/inbox/*.json` for control requests:
+  - {"action": "start",  "prefer_gpus": ["G4", "H100", "A100"], "min_vram_gb": 75, "timeout_sec": 900}
   - {"action": "stop"}
   - {"action": "status"}
-  - {"action": "repair", "prefer_gpus": ["G4", "H100"], "min_vram_gb": 75, "timeout_sec": 900}
+  - {"action": "repair", "prefer_gpus": ["G4", "H100", "A100"], "min_vram_gb": 75, "timeout_sec": 900}
 
 Writes results atomically to `<ctl-dir>/outbox/<request_id>.result.json`
 and keeps `<ctl-dir>/outbox/heartbeat.json` updated every 30s.
@@ -27,6 +27,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import urllib.error
@@ -42,43 +43,122 @@ CHROME_PATHS = [
 
 DEFAULT_COLAB_URL = "https://colab.research.google.com/drive/YOUR_COLAB_NOTEBOOK_ID"
 DEFAULT_HEALTH_URL = "https://h3.example.com/health"
+ALLOWED_GPUS = ("G4", "H100", "A100")
+
+
+def sanitize_prefer_gpus(raw: Any, default: list[str] | None = None) -> list[str]:
+    fallback = list(default or ["G4", "H100", "A100"])
+    if not isinstance(raw, list):
+        return fallback
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        g = item.strip().upper()
+        if g in ALLOWED_GPUS and g not in cleaned:
+            cleaned.append(g)
+    return cleaned or fallback
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def atomic_write_json(path: pathlib.Path, data: dict[str, Any]) -> None:
+def resolve_watchdog_file(ctl_dir: pathlib.Path) -> pathlib.Path:
+    """Prefer `<ctl_dir>/state/watchdog.json` (owned & written solely by watcher — no sticky-bit EPERM).
+    On upgrade from legacy `<ctl_dir>/watchdog.json`, preserve existing settings (e.g. enabled=false)
+    by migrating into `state/watchdog.json` when writable, or falling back to the legacy path."""
+    state_dir = ctl_dir / "state"
+    state_file = state_dir / "watchdog.json"
+    legacy_file = ctl_dir / "watchdog.json"
+    if state_file.exists():
+        return state_file
+    if legacy_file.exists() and not legacy_file.is_symlink():
+        if state_dir.is_dir() and os.access(str(state_dir), os.W_OK):
+            try:
+                migrated = json.loads(legacy_file.read_text(encoding="utf-8"))
+                if isinstance(migrated, dict):
+                    atomic_write_json(state_file, migrated, mode=0o640)
+                    return state_file
+            except Exception as e:
+                print(f"[{utc_now()}] Warn: failed to migrate legacy {legacy_file}: {e}", flush=True)
+        return legacy_file
+    if state_dir.is_dir() and os.access(str(state_dir), os.W_OK):
+        return state_file
+    return legacy_file
+
+
+def atomic_write_json(path: pathlib.Path, data: dict[str, Any], mode: int = 0o640) -> None:
+    if path.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = pathlib.Path(tmp_name)
     try:
-        os.chmod(tmp, 0o644)
-    except OSError:
-        pass
-    os.replace(tmp, path)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def append_wd_log(outbox: pathlib.Path, msg: str) -> None:
     try:
         log_path = outbox / "watchdog.log"
-        with open(log_path, "a", encoding="utf-8") as f:
+        if log_path.is_symlink():
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(log_path), flags, 0o640)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(f"[{utc_now()}] {msg}\n")
-        try:
-            os.chmod(log_path, 0o644)
-        except OSError:
-            pass
     except Exception:
         pass
+
+
+def safe_screenshot(page, dest: pathlib.Path, mode: int = 0o640) -> None:
+    if dest.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".png", dir=str(dest.parent))
+    os.close(fd)
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        page.screenshot(path=str(tmp_path), full_page=False)
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def redact(text: str) -> str:
     if not text:
         return ""
-    # Redact long token-like substrings and Cloudflare secret fields
-    text = re.sub(r"AccountSecret[\"']?\s*[:=]\s*[\"']?[^\s\"',}]+", "AccountSecret:[REDACTED]", text)
-    text = re.sub(r"Bearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]", text)
-    text = re.sub(r"[A-Za-z0-9_\-]{36,}", "[REDACTED]", text)
+    # Redact Cloudflare secret fields, Bearer tokens, CLI --token args, printed API Tokens, and long random tokens
+    text = re.sub(r"(AccountSecret|TunnelSecret)[\"']?\s*[:=]\s*[\"']?[^\s\"',}]+", r"\1:[REDACTED]", text, flags=re.I)
+    text = re.sub(r"Bearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]", text, flags=re.I)
+    text = re.sub(r"(--token(?:\s+|=))[^\s\"']+", r"\1[REDACTED]", text)
+    text = re.sub(r"(API\s*Token\s*[:=]\s*)[^\s\"']+", r"\1[REDACTED]", text, flags=re.I)
+    text = re.sub(r"(H3_API_TOKEN\s*[:=]\s*)[^\s\"']+", r"\1[REDACTED]", text, flags=re.I)
+    text = re.sub(r"\b(?:hf|gho|ghp|sk)[_\-][A-Za-z0-9_\-]{16,}\b", "[REDACTED]", text)
+    text = re.sub(r"(?<![A-Za-z0-9_/\-.])[A-Za-z0-9_\-]{28,}(?![A-Za-z0-9_/\-.])", "[REDACTED]", text)
     return text
 
 
@@ -112,6 +192,23 @@ def probe_health(health_url: str, timeout: float = 8.0) -> dict[str, Any]:
         }
     except Exception as e:
         return {"reachable": False, "http_status": None, "error": repr(e)}
+
+
+def probe_health_with_retry(
+    health_url: str,
+    attempts: int = 3,
+    delay: float = 2.0,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    """Retry transient health probe misses before assuming the live server is down (N1/N6)."""
+    last: dict[str, Any] = {"reachable": False, "http_status": None, "error": "not probed"}
+    for i in range(max(1, attempts)):
+        last = probe_health(health_url, timeout=timeout)
+        if last.get("reachable"):
+            return last
+        if i + 1 < attempts:
+            time.sleep(delay)
+    return last
 
 
 def port_open(host: str, port: int) -> bool:
@@ -623,21 +720,24 @@ class ColabController:
                     pass
         return 0.0
 
-    def bg_watch_offline_colab(self, wd_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    def bg_watch_offline_colab(self, wd_cfg: dict[str, Any] | None = None, decline_drive_only: bool = False) -> dict[str, Any]:
         """24/7 Watchdog check run from the heartbeat loop when health is offline:
         1. Auto-decline Cell 2's optional Drive dialog ('No, thanks').
-        2. Auto-dismiss 'Failed to assign a backend' (Cancel — never accept CPU-only).
-        3. Reject & disconnect weak/under-sized GPUs (T4, L4, CPU, or 40GB A100 where VRAM < min_vram_gb) immediately!
-        4. If connected to a valid G4/H100/A100 (>=min_vram_gb) and not downloading yet, start Cells 1-5 once.
-        5. If disconnected and watchdog is enabled, re-request G4 / H100 every retry_interval_sec (default 180s)."""
+        2. When enabled, auto-dismiss 'Failed to assign a backend' (Cancel — never accept CPU-only).
+        3. When enabled, reject & disconnect weak/under-sized GPUs (T4, L4, 40GB A100) immediately!
+        4. When enabled, if connected to a valid G4/H100/A100 High-RAM and idle (no cell running), start Cells 1-5 once.
+        5. When enabled and disconnected, re-request preferred GPUs every retry_interval_sec (default 600s)."""
         wd_cfg = wd_cfg or {"enabled": False}
         info: dict[str, Any] = {"drive_declined": False, "bg_action": None, "badge": None}
         if not port_open("127.0.0.1", self.cdp_port):
             return info
         wd_enabled = bool(wd_cfg.get("enabled", True))
-        prefer_gpus = wd_cfg.get("prefer_gpus") or ["G4", "H100"]
+        if (not wd_enabled) and (not decline_drive_only):
+            # M4: When watchdog is disabled, perform zero mutating actions on Colab!
+            return info
+        prefer_gpus = sanitize_prefer_gpus(wd_cfg.get("prefer_gpus"), default=["G4", "H100", "A100"])
         min_vram_gb = float(wd_cfg.get("min_vram_gb", 75.0))
-        retry_interval = float(wd_cfg.get("retry_interval_sec", 180.0))
+        retry_interval = float(wd_cfg.get("retry_interval_sec", 600.0))
         from playwright.sync_api import sync_playwright
         try:
             with sync_playwright() as p:
@@ -657,6 +757,8 @@ class ColabController:
                         return info
                     if self._decline_optional_drive_prompt(page):
                         info["drive_declined"] = True
+                        return info
+                    if decline_drive_only or (not wd_enabled):
                         return info
                     st = self._read_page_state(page)
                     dlgs_low = " | ".join(d.get("txt", "") for d in (st.get("dialogs") or [])).lower()
@@ -743,7 +845,14 @@ class ColabController:
                             info["bg_action"] = f"downloading_protected(badge={badge}, vram={vram_c1})"
                             return info
 
-                        # Valid G4 / H100 / A100 connected & idle -> start Cells 1-5 ONCE
+                        # C2 guardrail: NEVER call _trigger_run_all if ANY code cell (e.g. Cell 4 or Cell 5) is already running!
+                        # Clicking a running cell's run button sends KeyboardInterrupt and kills the live server.
+                        any_cell_running = any(bool(c.get("running")) for c in (st.get("cells") or [])) or ("executing (" in badge.lower())
+                        if any_cell_running:
+                            info["bg_action"] = f"cell_already_running_protected(badge={badge})"
+                            return info
+
+                        # Valid G4 / H100 / A100 High-RAM connected & idle -> start Cells 1-5 ONCE
                         if not getattr(self, "_bg_cells_triggered", False):
                             if any(k in badge_up for k in ["G4", "H100", "A100"]):
                                 self._bg_cells_triggered = True
@@ -933,6 +1042,15 @@ class ColabController:
         return {"ok": len(clicked_indices) > 0, "clicked_cells": clicked_indices}
 
     def _trigger_run_all(self, page) -> dict[str, Any]:
+        # N1 guardrail (shared across ALL callers: bg_watch, action_start, action_repair):
+        # NEVER click cell run buttons if ANY code cell is already running — clicking toggles Interrupt!
+        try:
+            st_cur = self._read_page_state(page)
+            badge_cur = self._read_status_badge(page)
+            if any(bool(c.get("running")) for c in (st_cur.get("cells") or [])) or ("executing (" in badge_cur.lower()):
+                return {"ok": True, "already_running": True, "badge": badge_cur}
+        except Exception as e:
+            return {"ok": False, "status": "page_state_read_failed", "error": f"Refusing Run all because page state could not be read: {e!r}"}
         # Primary: directly click colab-run-button on ALL code cells (1, 2, 3, 4, 5)
         # Note: Cell 2 MUST run so ACTIVE_DRIVE_DIR is defined; optional Drive prompt is declined automatically!
         direct = self._click_code_cell_run_buttons(page, skip_drive_cell=False)
@@ -1024,11 +1142,7 @@ class ColabController:
                 break
         if outbox is not None:
             shot = outbox / "colab-sessions.png"
-            page.screenshot(path=str(shot), full_page=False)
-            try:
-                os.chmod(shot, 0o644)
-            except OSError:
-                pass
+            safe_screenshot(page, shot)
         # Close Active sessions modal
         try:
             close_btn = page.get_by_role("button", name=re.compile(r"^(Close|关闭)$", re.I)).first
@@ -1064,11 +1178,7 @@ class ColabController:
                 sel = self._select_preferred_gpu(page, [gpu], allow_fast_path=False)
                 if not sel.get("ok"):
                     shot = outbox / "colab-second-test.png"
-                    page.screenshot(path=str(shot), full_page=False)
-                    try:
-                        os.chmod(shot, 0o644)
-                    except OSError:
-                        pass
+                    safe_screenshot(page, shot)
                     return {"ok": False, "status": "gpu_select_failed", "gpu_selection": sel, "shot": str(shot)}
 
                 tun_logs: list[dict[str, Any]] = []
@@ -1118,11 +1228,7 @@ class ColabController:
                         break
 
                 shot = outbox / "colab-second-test.png"
-                page.screenshot(path=str(shot), full_page=False)
-                try:
-                    os.chmod(shot, 0o644)
-                except OSError:
-                    pass
+                safe_screenshot(page, shot)
 
                 # Disconnect & close the blank test tab unless keep_open=True
                 if not keep_open:
@@ -1220,11 +1326,7 @@ class ColabController:
                 return {"ok": False, "error": "Could not click Manage sessions."}
             time.sleep(4.0)
             shot = outbox / "colab-sessions.png"
-            page.screenshot(path=str(shot), full_page=False)
-            try:
-                os.chmod(shot, 0o644)
-            except OSError:
-                pass
+            safe_screenshot(page, shot)
             page.keyboard.press("Escape")
             return {"ok": True, "status": "sessions_checked", "shot": str(shot)}
 
@@ -1233,11 +1335,7 @@ class ColabController:
     def action_screenshot(self, outbox: pathlib.Path) -> dict[str, Any]:
         def _do(page):
             shot = outbox / "colab-screen.png"
-            page.screenshot(path=str(shot), full_page=False)
-            try:
-                os.chmod(shot, 0o644)
-            except OSError:
-                pass
+            safe_screenshot(page, shot)
             st = self._read_page_state(page)
             # Also collect deep text of any visible overlays/popups/side panels
             deep_text = page.evaluate(
@@ -1295,11 +1393,7 @@ class ColabController:
             time.sleep(2.5)
             if outbox is not None:
                 shot = outbox / "colab-resources.png"
-                page.screenshot(path=str(shot), full_page=False)
-                try:
-                    os.chmod(shot, 0o644)
-                except OSError:
-                    pass
+                safe_screenshot(page, shot)
             panel_text = page.evaluate(
                 """() => {
                 const body = (document.body && document.body.innerText) || '';
@@ -1370,14 +1464,14 @@ class ColabController:
         timeout_sec: int = 900,
         force_restart: bool = False,
     ) -> dict[str, Any]:
-        prefer_gpus = prefer_gpus or ["G4", "H100"]
+        prefer_gpus = sanitize_prefer_gpus(prefer_gpus, default=["G4", "H100", "A100"])
 
-        # Fast-path: already online with adequate GPU
+        # Fast-path (C1/N1 fix): retry health probe before touching Colab; treat 401 Bearer as healthy online
         if not force_restart:
-            h = probe_health(self.health_url)
+            h = probe_health_with_retry(self.health_url, attempts=3, delay=2.0)
             if h.get("reachable"):
                 vram = float((h.get("data") or {}).get("vram_total_gb", 0) or 0)
-                if vram >= min_vram_gb:
+                if h.get("auth_required") or vram >= min_vram_gb:
                     return {
                         "ok": True,
                         "status": "already_online",
@@ -1508,12 +1602,13 @@ class ColabController:
                     })
                     continue
 
-                # Step 2: Runtime is connected! Verify Colab did NOT silently downgrade to T4/L4 before downloading 124GB!
+                # Step 2: Runtime is connected! Verify Colab did NOT silently downgrade to T4/L4/40GB-A100 before downloading 124GB!
                 try:
                     badge_conn = self._read_status_badge(page)
                     badge_up = badge_conn.upper()
                     toasts_conn = " ".join((self._read_page_state(page).get("toasts") or [])).lower()
-                    if any(k in badge_up for k in ["T4", "L4"]) or "connected to a t4" in toasts_conn or "connected to a l4" in toasts_conn:
+                    weak_a100_std = ("A100" in badge_up) and ("HIGH RAM" not in badge_up) and ("G4" not in badge_up) and ("H100" not in badge_up)
+                    if any(k in badge_up for k in ["T4", "L4"]) or weak_a100_std or "connected to a t4" in toasts_conn or "connected to a l4" in toasts_conn:
                         self._disconnect_runtime(page)
                         attempts.append({
                             "gpu": gpu,
@@ -1618,34 +1713,50 @@ class ColabController:
         min_vram_gb: float = 75.0,
         timeout_sec: int = 900,
     ) -> dict[str, Any]:
-        h = probe_health(self.health_url)
+        prefer_gpus = sanitize_prefer_gpus(prefer_gpus, default=["G4", "H100", "A100"])
+        # N6 fix: retry health probe 3 times so a single transient blip never triggers force_restart
+        h = probe_health_with_retry(self.health_url, attempts=3, delay=2.0)
         if h.get("reachable"):
             vram = float((h.get("data") or {}).get("vram_total_gb", 0) or 0)
-            if vram >= min_vram_gb:
+            if h.get("auth_required") or vram >= min_vram_gb:
                 return {"ok": True, "status": "already_healthy", "health": h}
         # Smart repair:
-        # 1. If a weight download / model load is ALREADY in progress (no traceback/error), NEVER kill it — just wait for /health!
-        # 2. Isolate the wait loop outside the try/except so an exception NEVER falls through to force_restart=True!
-        reuse_connected = False
+        # 1. If status inspection fails, NEVER blindly fall through to force_restart=True (N6).
+        # 2. If a weight download / model load (or any cell) is ALREADY running without errors, NEVER kill it — just wait for /health!
+        # 3. Isolate the wait loop outside the try/except so an exception NEVER falls through to force_restart=True!
         is_actively_loading = False
         try:
             st_rep = self.action_status()
+            if not st_rep.get("ok"):
+                return {
+                    "ok": False,
+                    "status": st_rep.get("status") or "status_check_failed",
+                    "error": st_rep.get("error") or "Unable to inspect Colab state safely before repair.",
+                    "detail": st_rep,
+                }
             colab_rep = st_rep.get("colab") or {}
             ct_rep = (colab_rep.get("connectText") or "").lower()
+            sb_rep = (colab_rep.get("statusBar") or "").lower()
             frames_txt = "\n".join(fr.get("out", "") for fr in (colab_rep.get("frame_outputs") or []))
             no_errors = ("Traceback" not in frames_txt) and ("KeyboardInterrupt" not in frames_txt)
             is_connected_rep = ("done" in ct_rep) or ("ram" in ct_rep and "disk" in ct_rep) or ("more_horiz" in ct_rep and "connecting" not in ct_rep)
+            any_running_rep = any(bool(c.get("running")) for c in (colab_rep.get("cells") or [])) or ("executing (" in sb_rep)
             if (
                 is_connected_rep
                 and no_errors
                 and (
-                    any(k in frames_txt for k in ["Downloading", "Reconstructing", "Fetching", "Loading checkpoint", "Loading MiniMaxAI"])
+                    any_running_rep
+                    or any(k in frames_txt for k in ["Downloading", "Reconstructing", "Fetching", "Loading checkpoint", "Loading MiniMaxAI"])
                     or bool(getattr(self, "_bg_cells_triggered", False))
                 )
             ):
                 is_actively_loading = True
-        except Exception:
-            pass
+        except Exception as e:
+            return {
+                "ok": False,
+                "status": "status_check_failed",
+                "error": f"Refusing force_restart because status inspection raised: {e!r}",
+            }
         if is_actively_loading:
             # Download/load already in progress — just poll /health without touching or restarting Colab!
             t0 = time.time()
@@ -1654,7 +1765,7 @@ class ColabController:
             while time.time() < deadline:
                 time.sleep(10.0)
                 try:
-                    self.bg_watch_offline_colab({"enabled": False})
+                    self.bg_watch_offline_colab({"enabled": False}, decline_drive_only=True)
                 except Exception:
                     pass
                 last_h = probe_health(self.health_url)
@@ -1671,7 +1782,7 @@ class ColabController:
             prefer_gpus=prefer_gpus,
             min_vram_gb=min_vram_gb,
             timeout_sec=timeout_sec,
-            force_restart=(not reuse_connected),
+            force_restart=True,
         )
 
 
@@ -1717,26 +1828,66 @@ def process_request(ctrl: ColabController, req_file: pathlib.Path, outbox: pathl
             res = ctrl.action_test_second_gpu(outbox, gpu=str(payload.get("gpu", "G4")), keep_open=bool(payload.get("keep_open", False)))
         elif action == "fix_cell2_cell5":
             res = ctrl.action_fix_cell2_cell5()
+        elif action == "watchdog_set":
+            # N2 single-writer pattern: watcher owns state/watchdog.json, avoiding sticky-bit EPERM across SSH/watcher users
+            wd_file = resolve_watchdog_file(outbox.parent)
+            existing: dict[str, Any] = {}
+            if wd_file.exists():
+                try:
+                    loaded = json.loads(wd_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except Exception:
+                    existing = {}
+            wd_new: dict[str, Any] = {
+                "enabled": bool(payload.get("enabled", existing.get("enabled", True))),
+                "prefer_gpus": (
+                    sanitize_prefer_gpus(payload.get("prefer_gpus"), default=["G4", "H100", "A100"])
+                    if "prefer_gpus" in payload and payload.get("prefer_gpus") is not None
+                    else sanitize_prefer_gpus(existing.get("prefer_gpus"), default=["G4", "H100", "A100"])
+                ),
+                "min_vram_gb": (
+                    float(payload["min_vram_gb"])
+                    if "min_vram_gb" in payload and payload.get("min_vram_gb") is not None
+                    else float(existing.get("min_vram_gb", 75.0))
+                ),
+                "retry_interval_sec": (
+                    int(payload["retry_interval_sec"])
+                    if "retry_interval_sec" in payload and payload.get("retry_interval_sec") is not None
+                    else int(existing.get("retry_interval_sec", 600))
+                ),
+            }
+            atomic_write_json(wd_file, wd_new, mode=0o640)
+            res = {"ok": True, "status": "watchdog_updated", "path": str(wd_file), "watchdog": wd_new}
         elif action == "stop":
-            # Pause 24/7 watchdog automatically on explicit stop so it doesn't immediately restart
-            wd_file = outbox.parent / "watchdog.json"
-            try:
-                wd = json.loads(wd_file.read_text(encoding="utf-8")) if wd_file.exists() else {}
-                wd["enabled"] = False
-                atomic_write_json(wd_file, wd)
-            except Exception:
-                pass
+            # Pause 24/7 watchdog automatically on explicit stop unless pause_watchdog=False (N5: weak-GPU auto-kick keeps watchdog alive)
+            pause_wd = bool(payload.get("pause_watchdog", True))
+            wd_pause_err: str | None = None
+            if pause_wd:
+                wd_file = resolve_watchdog_file(outbox.parent)
+                try:
+                    wd = json.loads(wd_file.read_text(encoding="utf-8")) if wd_file.exists() else {}
+                    wd["enabled"] = False
+                    atomic_write_json(wd_file, wd, mode=0o640)
+                except Exception as e:
+                    wd_pause_err = repr(e)
+                    print(f"[{utc_now()}] Error pausing watchdog at {wd_file}: {wd_pause_err}", flush=True)
+                    append_wd_log(outbox, f"stop_watchdog_pause_failed={wd_pause_err}")
             res = ctrl.action_stop()
+            res["watchdog_paused"] = (wd_pause_err is None) if pause_wd else False
+            if wd_pause_err is not None:
+                res["ok"] = False
+                res["watchdog_pause_error"] = wd_pause_err
         elif action == "start":
             res = ctrl.action_start(
-                prefer_gpus=payload.get("prefer_gpus", ["G4", "H100"]),
+                prefer_gpus=sanitize_prefer_gpus(payload.get("prefer_gpus"), default=["G4", "H100", "A100"]),
                 min_vram_gb=float(payload.get("min_vram_gb", 75.0)),
                 timeout_sec=int(payload.get("timeout_sec", 900)),
                 force_restart=bool(payload.get("force_restart", False)),
             )
         elif action == "repair":
             res = ctrl.action_repair(
-                prefer_gpus=payload.get("prefer_gpus", ["G4", "H100"]),
+                prefer_gpus=sanitize_prefer_gpus(payload.get("prefer_gpus"), default=["G4", "H100", "A100"]),
                 min_vram_gb=float(payload.get("min_vram_gb", 75.0)),
                 timeout_sec=int(payload.get("timeout_sec", 900)),
             )
@@ -1776,6 +1927,7 @@ def main() -> int:
     ap.add_argument("--cdp-port", type=int, default=9222, help="Localhost CDP port")
     ap.add_argument("--poll-sec", type=float, default=2.0, help="Directory poll interval in seconds")
     ap.add_argument("--heartbeat-sec", type=float, default=30.0, help="Heartbeat interval in seconds")
+    ap.add_argument("--offline-threshold", type=int, default=3, help="Consecutive offline health checks before watchdog triggers mutating actions (C2 protection)")
     ap.add_argument("--init-login", action="store_true", help="Launch dedicated Chrome window for one-time Google sign-in and exit")
     args = ap.parse_args()
 
@@ -1786,43 +1938,65 @@ def main() -> int:
     cfg_override = ctl_dir / "config.json"
     colab_url = args.colab_url
     health_url = args.health_url
+    cdp_port = args.cdp_port
     if cfg_override.exists():
         try:
             ov = json.loads(cfg_override.read_text(encoding="utf-8"))
             colab_url = ov.get("colab_url") or colab_url
             health_url = ov.get("health_url") or health_url
-        except Exception:
-            pass
+            if ov.get("cdp_port"):
+                cdp_port = int(ov["cdp_port"])
+        except Exception as e:
+            print(f"[{utc_now()}] Error: failed to parse {cfg_override}: {e}", file=sys.stderr, flush=True)
+            return 2
+
+    # M9: Refuse to silently idle on placeholder URLs
+    if "YOUR_COLAB_NOTEBOOK_ID" in colab_url or "h3.example.com" in health_url:
+        print(
+            f"[{utc_now()}] Error: placeholder colab_url/health_url detected.\n"
+            f"  Please configure {cfg_override} (see ctl/config.example.json) or pass --colab-url and --health-url.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
 
     if args.init_login:
         print(f"Launching dedicated Chrome profile at {profile_dir} -> {colab_url}")
-        ensure_chrome_cdp(chrome_bin, profile_dir, args.cdp_port, colab_url)
+        ensure_chrome_cdp(chrome_bin, profile_dir, cdp_port, colab_url)
         print("Sign into your Google account in that Chrome window, verify Colab opens, then return to Terminal.")
         return 0
 
     inbox = ctl_dir / "inbox"
     outbox = ctl_dir / "outbox"
     done_dir = ctl_dir / "done"
+    state_dir = ctl_dir / "state"
     for d in (inbox, outbox, done_dir):
         d.mkdir(parents=True, exist_ok=True)
+    # N3 fix: gracefully handle legacy root-owned ctl_dir when creating state/
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"[{utc_now()}] Warn: could not create {state_dir} ({e}); falling back to legacy watchdog.json path.", flush=True)
 
     ctrl = ColabController(
         colab_url=colab_url,
         health_url=health_url,
         chrome_bin=chrome_bin,
         profile_dir=profile_dir,
-        cdp_port=args.cdp_port,
+        cdp_port=cdp_port,
     )
 
     print(f"[{utc_now()}] h3_colab_watcher started", flush=True)
     print(f"  ctl_dir    : {ctl_dir}", flush=True)
     print(f"  colab_url  : {colab_url}", flush=True)
     print(f"  health_url : {health_url}", flush=True)
-    print(f"  cdp_port   : 127.0.0.1:{args.cdp_port}", flush=True)
+    print(f"  cdp_port   : 127.0.0.1:{cdp_port}", flush=True)
 
     script_path = pathlib.Path(__file__).resolve()
     script_mtime = script_path.stat().st_mtime if script_path.exists() else 0.0
     last_hb = 0.0
+    consecutive_offline = 0
+    offline_threshold = max(1, int(args.offline_threshold))
     while True:
         # Auto-reload cleanly if script on disk is updated
         try:
@@ -1833,25 +2007,33 @@ def main() -> int:
             pass
         now = time.time()
         if now - last_hb >= args.heartbeat_sec:
-            wd_file = ctl_dir / "watchdog.json"
-            wd_cfg = {"enabled": True, "prefer_gpus": ["G4", "H100"], "min_vram_gb": 75.0, "retry_interval_sec": 180}
+            wd_file = resolve_watchdog_file(ctl_dir)
+            wd_cfg = {"enabled": True, "prefer_gpus": ["G4", "H100", "A100"], "min_vram_gb": 75.0, "retry_interval_sec": 600}
             if wd_file.exists():
                 try:
                     wd_cfg.update(json.loads(wd_file.read_text(encoding="utf-8")))
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"[{utc_now()}] Warn: failed to parse {wd_file}: {e}", flush=True)
+            wd_cfg["prefer_gpus"] = sanitize_prefer_gpus(wd_cfg.get("prefer_gpus"), default=["G4", "H100", "A100"])
             h = probe_health(health_url, timeout=5.0)
-            cdp_ok = port_open("127.0.0.1", args.cdp_port)
+            cdp_ok = port_open("127.0.0.1", cdp_port)
             bg_info: dict[str, Any] = {"drive_declined": False, "bg_action": None, "badge": None}
             if (not h.get("reachable")) and cdp_ok:
-                bg_info = ctrl.bg_watch_offline_colab(wd_cfg)
-                if bg_info.get("drive_declined"):
-                    print(f"[{utc_now()}] Background watchdog declined optional Cell 2 Drive prompt", flush=True)
-                    append_wd_log(outbox, "drive_declined=True")
-                if bg_info.get("bg_action") and not str(bg_info["bg_action"]).startswith("allocating("):
-                    print(f"[{utc_now()}] Background watchdog action: {bg_info['bg_action']}", flush=True)
-                    append_wd_log(outbox, f"action={bg_info['bg_action']} badge={bg_info.get('badge')!r}")
+                consecutive_offline += 1
+                # C2 fix: require N consecutive offline probes before triggering mutating watchdog actions
+                # (unless cells were already triggered in this session and we are watching an active boot/download)
+                if consecutive_offline >= offline_threshold or bool(getattr(ctrl, "_bg_cells_triggered", False)):
+                    bg_info = ctrl.bg_watch_offline_colab(wd_cfg)
+                    if bg_info.get("drive_declined"):
+                        print(f"[{utc_now()}] Background watchdog declined optional Cell 2 Drive prompt", flush=True)
+                        append_wd_log(outbox, "drive_declined=True")
+                    if bg_info.get("bg_action") and not str(bg_info["bg_action"]).startswith("allocating("):
+                        print(f"[{utc_now()}] Background watchdog action: {bg_info['bg_action']}", flush=True)
+                        append_wd_log(outbox, f"action={bg_info['bg_action']} badge={bg_info.get('badge')!r}")
+                else:
+                    bg_info["bg_action"] = f"offline_debounce({consecutive_offline}/{offline_threshold})"
             else:
+                consecutive_offline = 0
                 ctrl._bg_cells_triggered = False
                 if h.get("reachable") and cdp_ok and wd_cfg.get("enabled", True):
                     rej = ctrl.bg_verify_online_gpu(wd_cfg)
@@ -1864,10 +2046,9 @@ def main() -> int:
                 {
                     "ts": utc_now(),
                     "pid": os.getpid(),
-                    "user": os.environ.get("USER", ""),
-                    "host": socket.gethostname(),
                     "cdp_open": cdp_ok,
                     "health_reachable": h.get("reachable", False),
+                    "consecutive_offline": consecutive_offline,
                     "watchdog_enabled": bool(wd_cfg.get("enabled", True)),
                     "bg_drive_declined": bg_info.get("drive_declined", False),
                     "bg_action": bg_info.get("bg_action"),
@@ -1879,10 +2060,10 @@ def main() -> int:
             )
             last_hb = now
 
-        # Process inbox requests in sorted chronological order, ignoring hidden/tmp or already-answered files
+        # Process inbox requests in sorted chronological order, ignoring symlinks, hidden/tmp, or already-answered files (H5 fix)
         req_files = sorted(
             p for p in inbox.glob("*.json")
-            if not p.name.startswith(".") and not (outbox / f"{p.stem}.result.json").exists()
+            if (not p.is_symlink()) and (not p.name.startswith(".")) and (not (outbox / f"{p.stem}.result.json").exists())
         )
         for rf in req_files:
             process_request(ctrl, rf, outbox, done_dir)
