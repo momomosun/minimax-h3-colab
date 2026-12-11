@@ -119,7 +119,21 @@ python3 h3_colab.py generate \
   --width 864 --height 480 --frames 124 --steps 20 \
   --out output.mp4
 
-# 若网络抖动导致轮询中断，可按 job_id 断点续查并下载成品
+# 文生图（MiniMax-H3-Image，固定 6 步直出，支持最高 4K；首次生图自动热切换并复用已加载的 62 GiB Text Encoder）
+python3 h3_colab.py generate-image \
+  --prompt "An overhead photograph of a minimalist studio desk with warm morning light" \
+  --width 1536 --height 2048 \
+  --out cover.png
+
+# 多图参考生图 / 编辑（最多 16 张 --ref-image，prompt 中用 <Picture 1> / <Picture 2> 引用）
+python3 h3_colab.py generate-image \
+  --prompt "Keep the character in <Picture 1>, place them in the cafe from <Picture 2> with soft evening lighting" \
+  --ref-image face.jpg \
+  --ref-image cafe.jpg \
+  --width 1536 --height 2048 \
+  --out edited.png
+
+# 若网络抖动导致轮询中断，可按 job_id 断点续查并下载成品（视频 MP4 与图片 PNG/JPG 均支持）
 python3 h3_colab.py fetch --job-id <JOB_ID> --out output.mp4
 
 # 主动释放 Colab GPU 运行时（省计算单元）
@@ -129,8 +143,12 @@ python3 h3_colab.py shutdown
 ```
 
 参数约束：
-- 分辨率自动对齐 32 倍数；帧数自动对齐 `17n + 5`（24fps）。
-- `ref2va` 模式下，传了 `--ref-audio` 时必须至少传 1 张 `--ref-image`，帧数区间 `141..345`（约 5–15 秒）。
+- **视频（`generate`）**：分辨率自动对齐 32 倍数；帧数自动对齐 `17n + 5`（24fps）。`ref2va` 模式下传了 `--ref-audio` 时必须至少传 1 张 `--ref-image`，帧数区间 `141..345`（约 5–15 秒）。
+- **生图（`generate-image` / `image`）**：基于 `MiniMaxAI/MiniMax-H3-Image` 固定 6 步蒸馏架构（无需传 `--steps`），支持最高 16 张 `--ref-image`（prompt 中用 `<Picture 1>` 引用；单张上限 25 MB，且 Cloudflare 免费隧道单请求总大小上限 100 MB，多图请适当压缩）；分辨率自动对齐 32 倍数且总像素 ≤ 20 MP（支持 4K 级预设：`2048x2048`、`1536x2048` 竖屏 3:4、`4096x4096`、`4736x3552` 4:3、`5472x3072` 16:9、`6272x2688` 21:9）。
+- **视频/生图自动热切换与磁盘要求**：
+  - 两个模型**仅共享**完全一致的 62 GiB Qwen3VL `text_encoder`（`tokenizer` 与 `processor` 体积小、各自独立加载避免预处理配置冲突）；服务端单次只在内存保留一个 Transformer，避免超过 167 GiB 系统内存。
+  - **磁盘要求**：仅跑视频需约 134 GiB；若同盘开启生图，首次生图前会先预校验缓存盘可用空间（需 `>= 70 GiB`，合计约 205 GiB）并**在拆掉视频管线之前**预下载约 64 GiB 图像权重（`transformer_diffusers` + `vae_diffusers`，约 2.5–5 分钟），若空间不足或网络中断不会影响正在线的视频服务，也不会删除任何用户作品。
+  - 建议将视频任务与生图任务**分批提交**，减少频繁热切换加载 60+ GiB 权重的耗时；`/health` 会返回 `active_mode`（`video` / `image` / `switching` / `error`）、`supports_image`（按缓存与磁盘空间实时判断）、`image_cached` 与 `last_switch_error`。
 
 ### 3. 给 Claude Code 的使用说明（可写入项目 `CLAUDE.md`）
 
@@ -138,6 +156,7 @@ python3 h3_colab.py shutdown
 - MiniMax-H3 远程生成服务已配置在 `~/.config/minimax-h3-colab.json`，通过 `h3_colab.py` 调用：
   - 健康检查：`python3 /path/to/h3_colab.py health`（需确认 `ok: true` 且 `vram_total_gb >= 75`）
   - 生成视频：`python3 /path/to/h3_colab.py generate --prompt ... --ref-image ... --ref-audio ... --width 768 --height 1344 --frames 245 --out out.mp4`
+  - 生成/编辑图片：`python3 /path/to/h3_colab.py generate-image --prompt ... [--ref-image ...] --width 1536 --height 2048 --out out.png`
 - 如果 `/health` 返回 `530 / 1033`，表示 Colab 正在重启或加载权重，等待几分钟重试即可（若已部署看门狗会自动恢复）。
 ```
 

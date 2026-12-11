@@ -159,6 +159,13 @@ def download_file(url: str, token: str, dest: Path, timeout: int = 300) -> int:
                 total += len(buf)
         tmp.replace(dest)
         return total
+    except urllib.error.HTTPError as exc:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        if exc.code == 410:
+            sys.exit(f"Output file is no longer available on Colab (HTTP 410 Gone): {detail}")
+        sys.exit(f"HTTP {exc.code} downloading from {url}:\n{detail}")
     except Exception:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
@@ -313,6 +320,17 @@ def wait_and_download_job(
             last_status = status
 
         if status == "completed":
+            srv_ext = str(status_obj.get("file_ext") or "").lower().lstrip(".")
+            out_ext = out_path.suffix.lower().lstrip(".")
+            if srv_ext and out_ext and (
+                (srv_ext == "jpg" and out_ext not in ("jpg", "jpeg"))
+                or (srv_ext != "jpg" and out_ext != srv_ext)
+            ):
+                print(
+                    f"[warn] Output file extension '.{out_ext}' differs from server job format '.{srv_ext}' "
+                    f"(kind={status_obj.get('kind', 'unknown')}).",
+                    flush=True,
+                )
             break
         if status == "failed":
             err = status_obj.get("error", "Unknown error")
@@ -325,13 +343,88 @@ def wait_and_download_job(
             )
         time.sleep(poll_interval)
 
-    print(f"Downloading MP4 to {out_path} ...")
+    print(f"Downloading output to {out_path} ...")
     size = download_file(f"{url}/jobs/{q_job_id}/download", token, out_path)
     duration = status_obj.get("duration_sec")
     extra = f", server_time={duration:.1f}s" if isinstance(duration, (int, float)) else ""
     print(f"Done! Saved {out_path} ({size / (1024 * 1024):.2f} MB{extra})")
     if status_obj.get("drive_path"):
         print(f"Google Drive backup: {status_obj['drive_path']}")
+
+
+def cmd_generate_image(args: argparse.Namespace) -> None:
+    url, token = load_config(args.url, args.token)
+
+    ref_image_args: list[str] = args.ref_images or []
+    if len(ref_image_args) > 16:
+        sys.exit(f"Too many --ref-image files ({len(ref_image_args)}); maximum is 16 for MiniMax-H3-Image.")
+
+    width = min(6272, snap_multiple(args.width, 32, 256))
+    height = min(6272, snap_multiple(args.height, 32, 256))
+    if width != args.width or height != args.height:
+        print(f"[note] Adjusted image resolution to multiples of 32 (256..6272): {args.width}x{args.height} -> {width}x{height}")
+
+    out_path = Path(args.out).expanduser().resolve()
+    out_ext = out_path.suffix.lower().lstrip(".")
+    fmt = (args.format or "").strip().lower()
+    if not fmt:
+        fmt = "jpg" if out_ext in ("jpg", "jpeg") else "png"
+    if fmt == "jpeg":
+        fmt = "jpg"
+    if fmt not in ("png", "jpg"):
+        sys.exit("--format must be 'png' or 'jpg'.")
+    if args.format and out_ext:
+        expected = ("jpg", "jpeg") if fmt == "jpg" else ("png",)
+        if out_ext not in expected:
+            sys.exit(
+                f"Output extension '.{out_ext}' conflicts with --format {fmt}. "
+                f"Please use a '.{fmt}' filename or omit --format."
+            )
+
+    if width * height > 20_000_000:
+        sys.exit(
+            f"Requested resolution {width}x{height} ({width * height / 1e6:.1f} MP) exceeds 20 MP safety limit "
+            "(recommended presets: 4096x4096, 4736x3552, 5472x3072, 6272x2688)."
+        )
+
+    files: list[tuple[str, Path]] = []
+    for img_arg in ref_image_args:
+        p = Path(img_arg).expanduser().resolve()
+        if not p.is_file():
+            sys.exit(f"Reference image not found: {p}")
+        files.append(("ref_images", p))
+
+    fields: dict[str, Any] = {
+        "prompt": args.prompt,
+        "width": width,
+        "height": height,
+        "output_format": fmt,
+    }
+    if args.seed is not None:
+        fields["seed"] = args.seed
+
+    body, content_type = encode_multipart(fields, files)
+    ref_summary = f", ref_images={len(ref_image_args)}" if ref_image_args else ""
+    print(f"Submitting image job to {url}/generate_image ({width}x{height}, format={fmt}{ref_summary})...")
+    try:
+        job = http_json_raw("POST", f"{url}/generate_image", token, body=body, content_type=content_type, timeout=120)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 404:
+            sys.exit(
+                f"HTTP 404 from {url}/generate_image — your running Colab Notebook does not yet have "
+                "the MiniMax-H3-Image endpoint. Please update minimax_h3_colab_server.ipynb on Colab and re-run Cells 4 & 5."
+            )
+        sys.exit(f"HTTP {exc.code} from {url}/generate_image:\n{detail}")
+    except urllib.error.URLError as exc:
+        sys.exit(f"Connection failed ({url}/generate_image): {exc.reason}")
+    except (TimeoutError, OSError) as exc:
+        sys.exit(f"Request error ({url}/generate_image): {exc}")
+    job_id = job.get("job_id")
+    if not job_id:
+        sys.exit(f"Unexpected response from /generate_image: {job}")
+    print(f"Image job queued: {job_id}")
+    wait_and_download_job(url, token, job_id, out_path, args.poll_interval, args.timeout)
 
 
 def cmd_fetch(args: argparse.Namespace) -> None:
@@ -425,6 +518,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--poll-interval", type=float, default=3.0, help="Status poll interval in seconds")
     p_gen.add_argument("--timeout", type=int, default=1800, help="Max wait seconds (default 1800)")
     p_gen.set_defaults(func=cmd_generate)
+
+    p_img = sub.add_parser(
+        "generate-image",
+        aliases=["image"],
+        help="Generate or edit a high-res image on Colab via MiniMaxAI/MiniMax-H3-Image (6-step distilled)",
+        description=(
+            "Generate or edit an image on Colab via MiniMaxAI/MiniMax-H3-Image.\n"
+            "Supports Text-to-Image and multi-reference editing (up to 16 --ref-image files,\n"
+            "referenced in --prompt as <Picture 1>, <Picture 2>, ...).\n"
+            "Recommended sizes (multiples of 32): 2048x2048, 1536x2048 (3:4), 4096x4096, 4736x3552 (4:3), 5472x3072 (16:9)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_img.add_argument("--prompt", required=True, help="Image generation or editing prompt (use <Picture 1> for --ref-image)")
+    p_img.add_argument("--out", required=True, help="Local output .png or .jpg path")
+    p_img.add_argument("--width", type=int, default=2048, help="Width (multiple of 32, 256..6272, default 2048)")
+    p_img.add_argument("--height", type=int, default=2048, help="Height (multiple of 32, 256..6272, default 2048)")
+    p_img.add_argument("--seed", type=int, default=None, help="Random seed")
+    p_img.add_argument(
+        "--format",
+        choices=["png", "jpg", "jpeg"],
+        default=None,
+        help="Output image format (default: inferred from --out extension, else png)",
+    )
+    p_img.add_argument(
+        "--ref-image",
+        action="append",
+        default=[],
+        dest="ref_images",
+        help="Optional reference image path for editing/conditioning (repeatable, up to 16; maps to <Picture 1>, <Picture 2>...)",
+    )
+    p_img.add_argument("--poll-interval", type=float, default=3.0, help="Status poll interval in seconds")
+    p_img.add_argument("--timeout", type=int, default=1800, help="Max wait seconds (default 1800; first image call downloads ~64 GiB weights)")
+    p_img.set_defaults(func=cmd_generate_image)
 
     return parser
 

@@ -1,6 +1,6 @@
 # MiniMax-H3 Google Colab 部署与 24/7 自动看门狗
 
-在 Google Colab Pro+ 的高显存 GPU（**G4 96GB / H100 80GB / A100 High-RAM 80GB**）上运行原版 BF16 **MiniMaxAI/MiniMax-H3**（`t2va` / `fl2va` / `ref2va` 音视频同步生成），通过 **Cloudflare Named Tunnel** 暴露为**固定 HTTPS 域名**，并配套一套 **macOS 24/7 纯 Python Playwright 看门狗**实现掉线自愈、自动抢卡、秒踢低配卡（T4 / L4 / 40GB A100）。
+在 Google Colab Pro+ 的高显存 GPU（**G4 96GB / H100 80GB / A100 High-RAM 80GB**）上运行原版 BF16 **MiniMaxAI/MiniMax-H3**（`t2va` / `fl2va` / `ref2va` 音视频同步生成）与 **MiniMaxAI/MiniMax-H3-Image**（4K 文生图 / 最多 16 图参考编辑，共享 62 GiB Text Encoder 按需热切换），通过 **Cloudflare Named Tunnel** 暴露为**固定 HTTPS 域名**，并配套一套 **macOS 24/7 纯 Python Playwright 看门狗**实现掉线自愈、自动抢卡、秒踢低配卡（T4 / L4 / 40GB A100）。
 
 > 完整一步步部署手册请看 **[DEPLOY.md](./DEPLOY.md)**。
 
@@ -21,7 +21,7 @@ flowchart LR
 | --- | --- |
 | `DEPLOY.md` | **完整部署与运维手册**（固定域名、Colab Secrets、客户端、24/7 看门狗、避坑指南） |
 | `minimax_h3_colab_server.ipynb` | 上传到 Google Colab 运行的服务器端 Notebook（Cell 1–5） |
-| `h3_colab.py` | 本机客户端 CLI（纯 Python 3 标准库，零外部依赖；支持 `configure` / `health` / `generate` / `fetch` / `shutdown`） |
+| `h3_colab.py` | 本机客户端 CLI（纯 Python 3 标准库，零外部依赖；支持 `configure` / `health` / `generate` / `generate-image` / `fetch` / `shutdown`） |
 | `ctl/h3_colab_watcher.py` | 常驻 Mac 上运行的 24/7 看门狗 + 目录队列控制器（自动抢卡、自动点掉 Drive 弹窗、0 秒踢 T4/L4/40GB A100、自动热重载） |
 | `ctl/h3_colab_ctl.py` | 远程控制 CLI（通过 SSH 往 `/Users/Shared/h3-colab-ctl/inbox/` 写指令：`heartbeat` / `status` / `resources` / `screenshot` / `sessions` / `test_second_gpu` / `fix_cell2_cell5` / `watchdog_on` / `watchdog_off` / `start` / `stop` / `repair`） |
 | `ctl/setup_watcher.sh` | 常驻 Mac 一键安装 venv + Playwright + Chrome 首次登录 + `LaunchAgent` 守护进程 |
@@ -51,6 +51,19 @@ python3 h3_colab.py generate \
   --ref-audio voice.mp3 \
   --width 768 --height 1344 --frames 245 \
   --out take.mp4
+
+# 生成高清图片 / 参考图改图（MiniMax-H3-Image，6 步直出，首次调用自动按需加载 ~64 GiB 图像权重）
+python3 h3_colab.py generate-image \
+  --prompt "An overhead studio photo of a minimalist desk setup, warm morning sunlight" \
+  --width 1536 --height 2048 \
+  --out cover.png
+
+# 多图参考编辑（最多 16 张 --ref-image，prompt 中用 <Picture 1> 引用）
+python3 h3_colab.py generate-image \
+  --prompt "Keep the person in <Picture 1>, change the background to a cozy Tokyo coffee shop at dusk" \
+  --ref-image face.jpg \
+  --width 1536 --height 2048 \
+  --out edited.png
 ```
 
 ## 安全说明
